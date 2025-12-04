@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Macro Meal Planner</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load React, ReactDOM, and Babel for single-file JSX -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+        /* Optional custom scrollbar styling for aesthetics */
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        .meal-card-animation {
+            transition: transform 0.3s ease, box-shadow 0.3s ease;
+        }
+        .meal-card-animation:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
+        }
+    </style>
+</head>
+<body class="bg-gray-50">
+
+    <div id="root">
+        <!-- React component will render here -->
+    </div>
+
+    <script type="text/babel">
+        // Configuration for API and exponential backoff
+        const API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=`;
+        const MAX_RETRIES = 5;
+
+        // Utility function for exponential backoff retry logic
+        const fetchWithRetry = async (url, options, retries = 0) => {
+            try {
+                const response = await fetch(url, options);
+
+                if (response.status === 429 && retries < MAX_RETRIES) {
+                    const delay = Math.pow(2, retries) * 1000 + Math.random() * 1000;
+                    console.warn(`Rate limit hit (429). Retrying in ${Math.round(delay / 1000)}s...`);
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    return fetchWithRetry(url, options, retries + 1);
+                }
+                
+                if (!response.ok) {
+                    throw new Error(`API Error: ${response.status} ${response.statusText}`);
+                }
+
+                return response;
+            } catch (error) {
+                if (retries < MAX_RETRIES) {
+                    const delay = Math.pow(2, retries) * 1000 + Math.random() * 1000;
+                    console.error(`Fetch failed on attempt ${retries + 1}. Retrying in ${Math.round(delay / 1000)}s...`);
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    return fetchWithRetry(url, options, retries + 1);
+                }
+                throw new Error(`Failed to fetch content after ${MAX_RETRIES} attempts. Error: ${error.message}`);
+            }
+        };
+
+        // Main React Component
+        const App = () => {
+            const [goal, setGoal] = React.useState('Lose Fat');
+            const [restrictions, setRestrictions] = React.useState('None');
+            const [calories, setCalories] = React.useState(2000);
+
+            const [loading, setLoading] = React.useState(false);
+            const [mealPlan, setMealPlan] = React.useState(null);
+            const [error, setError] = React.useState(null);
+
+            // JSON Schema Definition for Structured Output (CRITICAL for data integrity)
+            const mealPlanSchema = {
+                type: "ARRAY",
+                description: "A list of 5 complete meals (Breakfast, Snack, Lunch, Snack, Dinner) for one day.",
+                items: {
+                type: "OBJECT",
+                properties: {
+                    mealName: { type: "STRING", description: "The type of meal (e.g., Breakfast, Mid-Morning Snack, Dinner)." },
+                    recipeName: { type: "STRING", description: "A creative and descriptive name for the recipe." },
+                    ingredients: {
+                    type: "ARRAY",
+                    items: { type: "STRING", description: "A single ingredient with its exact quantity (e.g., '150g Chicken Breast')." }
+                    },
+                    preparation: { type: "STRING", description: "Clear, step-by-step instructions for preparing the meal." },
+                    macros: {
+                    type: "OBJECT",
+                    description: "Approximate macronutrient breakdown for this specific meal.",
+                    properties: {
+                        protein: { type: "STRING", description: "Grams of protein (e.g., '45g')." },
+                        carbs: { type: "STRING", description: "Grams of carbohydrates (e.g., '55g')." },
+                        fat: { type: "STRING", description: "Grams of fat (e.g., '20g')." }
+                    },
+                    required: ["protein", "carbs", "fat"]
+                    }
+                },
+                required: ["mealName", "recipeName", "ingredients", "preparation", "macros"]
+                }
+            };
+
+            const generatePlan = React.useCallback(async () => {
+                setError(null);
+                setLoading(true);
+                setMealPlan(null);
+
+                const systemPrompt = `You are a world-class, certified nutritionist and chef. Your task is to design a perfectly balanced, 5-meal daily plan. The total calorie count for the five meals must be as close as possible to the user's calorie target. You MUST strictly adhere to the user's dietary restrictions and fitness goal. You MUST return the output as a valid JSON array matching the provided schema. Do not include any commentary outside the JSON block.`;
+
+                const userQuery = `Generate a 5-meal plan.
+                1. Fitness Goal: ${goal}
+                2. Dietary Restrictions: ${restrictions}
+                3. Total Daily Calorie Target: ${calories} kcal.`;
+
+                const payload = {
+                    contents: [{ parts: [{ text: userQuery }] }],
+                    systemInstruction: { parts: [{ text: systemPrompt }] },
+                    generationConfig: {
+                        responseMimeType: "application/json",
+                        responseSchema: mealPlanSchema
+                    }
+                };
+
+                try {
+                    const response = await fetchWithRetry(API_URL, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    
+                    const result = await response.json();
+                    
+                    const candidate = result?.candidates?.[0];
+                    if (candidate && candidate.content?.parts?.[0]?.text) {
+                        const jsonText = candidate.content.parts[0].text;
+                        
+                        // Attempt to parse the JSON text
+                        const parsedJson = JSON.parse(jsonText);
+                        setMealPlan(parsedJson);
+
+                    } else {
+                        setError("AI could not generate a valid plan. Try adjusting your constraints.");
+                    }
+
+                } catch (err) {
+                    console.error("Gemini API call failed:", err);
+                    setError("Failed to connect to the AI service. Please try again later.");
+                } finally {
+                    setLoading(false);
+                }
+            }, [goal, restrictions, calories]);
+
+            const getTotalMacros = (plan) => {
+                if (!plan) return { protein: 0, carbs: 0, fat: 0 };
+                return plan.reduce((acc, meal) => {
+                    // Remove 'g' and parse as float, defaulting to 0 if NaN
+                    acc.protein += parseFloat(meal.macros.protein.replace('g', '')) || 0;
+                    acc.carbs += parseFloat(meal.macros.carbs.replace('g', '')) || 0;
+                    acc.fat += parseFloat(meal.macros.fat.replace('g', '')) || 0;
+                    return acc;
+                }, { protein: 0, carbs: 0, fat: 0 });
+            };
+
+            const totalMacros = getTotalMacros(mealPlan);
+            const totalCalories = (totalMacros.protein * 4) + (totalMacros.carbs * 4) + (totalMacros.fat * 9);
+
+            // Tailwind CSS classes for consistent styling
+            const inputClass = "w-full p-3 border border-gray-300 rounded-lg focus:ring-red-500 focus:border-red-500 transition duration-150";
+            const labelClass = "block text-sm font-medium text-gray-700 mb-1";
+            const cardClass = "bg-white p-6 rounded-xl shadow-xl border border-gray-100";
+
+
+            // --- UI RENDERING ---
+
+            return (
+                <div className="min-h-screen bg-gray-50 p-4 md:p-8 flex justify-center">
+                <div className="w-full max-w-4xl">
+                    <header className="text-center mb-8">
+                        <h1 className="text-4xl font-extrabold text-gray-900 flex items-center justify-center">
+                            <svg className="w-8 h-8 mr-3 text-red-500" fill="currentColor" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg"><path fillRule="evenodd" d="M10 2a8 8 0 100 16 8 8 0 000-16zM5.293 8.293a1 1 0 011.414 0L10 11.586l3.293-3.293a1 1 0 111.414 1.414l-4 4a1 1 0 01-1.414 0l-4-4a1 1 0 010-1.414z" clipRule="evenodd"></path></svg>
+                            <span className="text-red-500">AI</span> Macro Meal Planner
+                        </h1>
+                        <p className="text-gray-600 mt-2 text-lg">Generate 5 perfectly balanced meals based on your goals and diet.</p>
+                    </header>
+
+                    {/* Input Form Card */}
+                    <div className={cardClass}>
+                        <h2 className="text-2xl font-semibold text-gray-800 mb-6 border-b pb-3">Your Daily Input</h2>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+                            
+                            {/* Goal Selection */}
+                            <div>
+                                <label htmlFor="goal" className={labelClass}>Fitness Goal</label>
+                                <select id="goal" value={goal} onChange={(e) => setGoal(e.target.value)} className={inputClass}>
+                                    <option>Lose Fat</option>
+                                    <option>Build Muscle</option>
+                                    <option>Maintain Weight</option>
+                                </select>
+                            </div>
+
+                            {/* Calorie Target */}
+                            <div>
+                                <label htmlFor="calories" className={labelClass}>Calorie Target (kcal)</label>
+                                <input
+                                    type="number"
+                                    id="calories"
+                                    min="1000"
+                                    max="5000"
+                                    value={calories}
+                                    onChange={(e) => setCalories(e.target.value)}
+                                    className={inputClass}
+                                />
+                            </div>
+
+                            {/* Dietary Restrictions */}
+                            <div>
+                                <label htmlFor="restrictions" className={labelClass}>Dietary Restrictions (e.g., Keto, Vegan, Gluten-Free)</label>
+                                <input
+                                    type="text"
+                                    id="restrictions"
+                                    placeholder="e.g., Vegan, Gluten-Free"
+                                    value={restrictions}
+                                    onChange={(e) => setRestrictions(e.target.value)}
+                                    className={inputClass}
+                                />
+                            </div>
+                        </div>
+
+                        <button 
+                            onClick={generatePlan} 
+                            disabled={loading}
+                            className={`mt-8 w-full font-bold py-3 px-4 rounded-lg transition duration-150 transform focus:outline-none focus:ring-4 
+                                ${loading 
+                                    ? 'bg-gray-400 cursor-not-allowed' 
+                                    : 'bg-red-500 text-white hover:bg-red-600 focus:ring-red-500/50'
+                                }`}
+                        >
+                            {loading ? (
+                                <span className="flex items-center justify-center">
+                                    <svg className="animate-spin h-5 w-5 mr-3" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                                    Generating Personalized Plan...
+                                </span>
+                            ) : 'Generate My Custom 5-Meal Plan'}
+                        </button>
+                    </div>
+
+                    {/* Error Message */}
+                    {error && (
+                        <div className="mt-6 p-4 bg-red-100 border border-red-400 text-red-700 rounded-lg">
+                            <p className="font-bold">Error:</p>
+                            <p>{error}</p>
+                        </div>
+                    )}
+
+                    {/* Meal Plan Output */}
+                    {mealPlan && (
+                        <div className="mt-8">
+                            <h2 className="text-3xl font-bold text-gray-800 mb-6 flex items-center">
+                                <svg className="w-7 h-7 mr-3 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.28 2.28 2.28-2.28M15 15h2.083l-2.083 2.083M10 10l.707.707 2.28-2.28M10 10h1M10 10v1"></path></svg>
+                                Your AI-Generated Meal Plan
+                            </h2>
+
+                            {/* Daily Macros Summary */}
+                            <div className={`${cardClass} mb-8 bg-green-50`}>
+                                <h3 className="text-xl font-bold text-green-700 mb-3 border-b border-green-200 pb-2">Daily Summary</h3>
+                                <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-center">
+                                    <div>
+                                        <p className="text-3xl font-extrabold text-gray-900">{calories}</p>
+                                        <p className="text-sm text-gray-500">Target (kcal)</p>
+                                    </div>
+                                    <div>
+                                        <p className="text-3xl font-extrabold text-green-600">{Math.round(totalCalories)}</p>
+                                        <p className="text-sm text-gray-500">Est. Total (kcal)</p>
+                                    </div>
+                                    <div>
+                                        <p className="text-3xl font-extrabold text-blue-600">{Math.round(totalMacros.protein)}g</p>
+                                        <p className="text-sm text-gray-500">Total Protein</p>
+                                    </div>
+                                    <div>
+                                        <p className="text-3xl font-extrabold text-yellow-600">{Math.round(totalMacros.carbs)}g</p>
+                                        <p className="text-sm text-gray-500">Total Carbs & Fat</p>
+                                    </div>
+                                </div>
+                            </div>
+
+                            {/* Individual Meal Cards */}
+                            <div className="space-y-6">
+                                {mealPlan.map((meal, index) => (
+                                    <div key={index} className={`${cardClass} meal-card-animation`}>
+                                        <h3 className="text-xl font-bold text-red-500">{meal.mealName}: {meal.recipeName}</h3>
+                                        
+                                        <div className="mt-3 grid grid-cols-1 md:grid-cols-3 gap-4 border-b pb-4 mb-4">
+                                            <div className="p-3 bg-blue-50 rounded-lg text-center">
+                                                <p className="text-2xl font-bold text-blue-700">{meal.macros.protein}</p>
+                                                <p className="text-xs font-medium text-gray-500">Protein</p>
+                                            </div>
+                                            <div className="p-3 bg-blue-50 rounded-lg text-center">
+                                                <p className="text-2xl font-bold text-blue-700">{meal.macros.carbs}</p>
+                                                <p className="text-xs font-medium text-gray-500">Carbs</p>
+                                            </div>
+                                            <div className="p-3 bg-blue-50 rounded-lg text-center">
+                                                <p className="text-2xl font-bold text-blue-700">{meal.macros.fat}</p>
+                                                <p className="text-xs font-medium text-gray-500">Fat</p>
+                                            </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                                            {/* Ingredients List */}
+                                            <div>
+                                                <p className="font-semibold text-gray-800 mb-2 flex items-center">
+                                                    <svg className="w-4 h-4 mr-1 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
+                                                    Ingredients
+                                                </p>
+                                                <ul className="list-disc list-inside space-y-1 text-gray-600 pl-4">
+                                                    {meal.ingredients.map((item, i) => (
+                                                        <li key={i}>{item}</li>
+                                                    ))}
+                                                </ul>
+                                            </div>
+
+                                            {/* Preparation Steps */}
+                                            <div>
+                                                <p className="font-semibold text-gray-800 mb-2 flex items-center">
+                                                    <svg className="w-4 h-4 mr-1 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z"></path></svg>
+                                                    Preparation
+                                                </p>
+                                                <p className="text-gray-600 whitespace-pre-wrap">{meal.preparation}</p>
+                                            </div>
+                                        </div>
+                                    </div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+
+                </div>
+                </div>
+            );
+        };
+
+        // Render the component
+        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+    </script>
+</body>
+</html>
